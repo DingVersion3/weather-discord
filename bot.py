@@ -4,13 +4,23 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-from weather import get_weather_for_zip, WeatherLookupError
+# import close_session so the shared HTTP session shuts down cleanly.
+from weather import get_weather_for_zip, WeatherLookupError, close_session
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 intents = discord.Intents.default()
-client = discord.Client(intents=intents)
+
+
+# subclassed Client so we can hook shutdown and close the session.
+class WeatherBot(discord.Client):
+    async def close(self):
+        await close_session()
+        await super().close()
+
+
+client = WeatherBot(intents=intents)
 tree = app_commands.CommandTree(client)
 
 

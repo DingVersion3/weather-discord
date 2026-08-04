@@ -2,3 +2,5 @@
 /tests
 .env
 EOF
+__pycache__/
+*.pyc

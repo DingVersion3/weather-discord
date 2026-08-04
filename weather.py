@@ -12,6 +12,27 @@ USER_AGENT = "weather-discord (https://github.com/DingVersion3/weather-discord)"
 ZIPPOPOTAM_URL = "https://api.zippopotam.us/us/{zip_code}"
 NWS_POINTS_URL = "https://api.weather.gov/points/{lat},{lon}"
 
+# single shared session for the whole process. Creating a new
+# ClientSession per command allocates a fresh TCP connector and SSL context
+# each time, which is what was growing memory on every call.
+_session = None
+
+
+# lazily creates the shared session on first use.
+async def get_session() -> aiohttp.ClientSession:
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(headers={"User-Agent": USER_AGENT})
+    return _session
+
+
+# call on shutdown so the connector closes cleanly.
+async def close_session():
+    global _session
+    if _session is not None and not _session.closed:
+        await _session.close()
+        _session = None
+
 
 class WeatherLookupError(Exception):
     # Raised for any expected failure in the zip -> forecast pipeline.
@@ -37,9 +58,9 @@ async def get_coords_for_zip(session: aiohttp.ClientSession, zip_code: str) -> t
 
 async def get_forecast_url(session: aiohttp.ClientSession, lat: float, lon: float) -> str:
     # Given coordinates, ask NWS which grid forecast endpoint to use.
+    # User-Agent now set once on the session, not per request.
     url = NWS_POINTS_URL.format(lat=lat, lon=lon)
-    headers = {"User-Agent": USER_AGENT}
-    async with session.get(url, headers=headers) as resp:
+    async with session.get(url) as resp:
         if resp.status == 404:
             raise WeatherLookupError("That location is outside NWS coverage (US only).")
         if resp.status != 200:
@@ -51,8 +72,7 @@ async def get_forecast_url(session: aiohttp.ClientSession, lat: float, lon: floa
 
 async def get_forecast_periods(session: aiohttp.ClientSession, forecast_url: str) -> list[dict]:
     # Fetch the actual forecast periods from the grid endpoint.
-    headers = {"User-Agent": USER_AGENT}
-    async with session.get(forecast_url, headers=headers) as resp:
+    async with session.get(forecast_url) as resp:
         if resp.status != 200:
             raise WeatherLookupError("NWS forecast fetch failed. Try again later.")
         data = await resp.json()
@@ -67,10 +87,13 @@ async def get_weather_for_zip(zip_code: str) -> dict:
     #   - place_name: str
     #   - current: dict (first forecast period, e.g. "Today"/"Tonight")
     #   - upcoming: list[dict] (next couple periods after current)
-    async with aiohttp.ClientSession() as session:
-        lat, lon, place_name = await get_coords_for_zip(session, zip_code)
-        forecast_url = await get_forecast_url(session, lat, lon)
-        periods = await get_forecast_periods(session, forecast_url)
+    #
+    # reuses the shared session instead of creating/destroying one.
+    session = await get_session()
+
+    lat, lon, place_name = await get_coords_for_zip(session, zip_code)
+    forecast_url = await get_forecast_url(session, lat, lon)
+    periods = await get_forecast_periods(session, forecast_url)
 
     if not periods:
         raise WeatherLookupError("NWS returned no forecast data for that location.")
