@@ -4,8 +4,13 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-# import close_session so the shared HTTP session shuts down cleanly.
-from weather import get_weather_for_zip, WeatherLookupError, close_session
+# also import release_free_memory to trim the heap after each command.
+from weather import (
+    get_weather_for_zip,
+    WeatherLookupError,
+    close_session,
+    release_free_memory,
+)
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -13,14 +18,23 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 intents = discord.Intents.default()
 
 
-# subclassed Client so we can hook shutdown and close the session.
 class WeatherBot(discord.Client):
     async def close(self):
         await close_session()
         await super().close()
 
 
-client = WeatherBot(intents=intents)
+# max_messages=None disables discord.py's message cache. By default
+# it retains up to 1000 messages from your server's traffic -- growth that has
+# nothing to do with /weather calls. This bot never reads history, so it is
+# pure overhead.
+# chunk_guilds_at_startup=False stops the bot downloading and holding
+# the full member list of every guild it joins.
+client = WeatherBot(
+    intents=intents,
+    max_messages=None,
+    chunk_guilds_at_startup=False,
+)
 tree = app_commands.CommandTree(client)
 
 
@@ -66,6 +80,11 @@ async def weather(interaction: discord.Interaction, zipcode: str):
     embed.set_footer(text="Source: National Weather Service (weather.gov)")
 
     await interaction.followup.send(embed=embed)
+
+    # drop references and hand freed heap back to the OS so RSS
+    # falls after each command instead of only ever rising.
+    del result, current, upcoming, embed
+    release_free_memory()
 
 
 if __name__ == "__main__":
