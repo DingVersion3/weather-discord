@@ -145,7 +145,7 @@ async def droneweather(
         speed = fmt(w["speed_mph"], " mph")
         mark = " *" if w.get("estimated") else "  "
         direction = f" {w['direction']}" if w["direction"] else ""
-        lines.append(f"{w['height_m']:>4} m ({w['height_ft']:>3} ft)  {speed:>9}{mark}{direction}")
+        lines.append(f"{w['height_m']:>4} m ({w['height_ft']:>3} ft AGL)  {speed:>9}{mark}{direction}")
     gradient = "```\n" + "\n".join(lines) + "\n```"
 
     time_note = result["local_time"].replace("T", " ")
@@ -159,13 +159,13 @@ async def droneweather(
         description=(
             f"{time_note}\n"
             f"Ground elevation {fmt(result['elevation_ft'], ' ft')}\n\n"
-            f"**Winds aloft**\n{gradient}"
+            f"**Winds aloft** (above ground level)\n{gradient}"
             + (
                 "\\* 120 m is extrapolated from the 10 m and 80 m values "
                 "using a power-law fit; HRRR does not forecast it directly.\n"
                 if result.get("has_estimate") else ""
             )
-            + "120 m is about 394 ft, roughly the Part 107 ceiling."
+            + "120 m is about 394 ft AGL, roughly the Part 107 ceiling."
         ),
         color=discord.Color.dark_teal(),
     )
