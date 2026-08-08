@@ -1,16 +1,32 @@
+import logging
 import os
 
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-# also import release_free_memory to trim the heap after each command.
+from drone import (
+    get_drone_conditions,
+    parse_coordinates,
+    DroneLookupError,
+    WHEN_CHOICES,
+)
 from weather import (
     get_weather_for_zip,
     WeatherLookupError,
     close_session,
     release_free_memory,
 )
+
+# logging to stdout, which PM2 captures. Previously a generic
+# exception in a command handler was swallowed silently and nothing reached
+# the logs at all.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    handlers=[logging.StreamHandler()],
+)
+log = logging.getLogger("bot")
 
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -24,12 +40,6 @@ class WeatherBot(discord.Client):
         await super().close()
 
 
-# max_messages=None disables discord.py's message cache. By default
-# it retains up to 1000 messages from your server's traffic -- growth that has
-# nothing to do with /weather calls. This bot never reads history, so it is
-# pure overhead.
-# chunk_guilds_at_startup=False stops the bot downloading and holding
-# the full member list of every guild it joins.
 client = WeatherBot(
     intents=intents,
     max_messages=None,
@@ -41,7 +51,14 @@ tree = app_commands.CommandTree(client)
 @client.event
 async def on_ready():
     await tree.sync()
-    print(f"Logged in as {client.user}")
+    log.info("Logged in as %s", client.user)
+
+
+def fmt(value, unit: str = "") -> str:
+    # Any field can come back null; show that rather than crashing.
+    if value is None:
+        return "n/a"
+    return f"{value}{unit}"
 
 
 @tree.command(name="weather", description="Get the current weather and short forecast for a US zip code")
@@ -52,9 +69,13 @@ async def weather(interaction: discord.Interaction, zipcode: str):
     try:
         result = await get_weather_for_zip(zipcode)
     except WeatherLookupError as e:
+        # expected failures now logged as one-liners.
+        log.info("/weather zip=%s failed: %s", zipcode, e)
         await interaction.followup.send(f"⚠️ {e}")
         return
     except Exception:
+        # full traceback to PM2 instead of silent swallow.
+        log.exception("/weather zip=%s unexpected error", zipcode)
         await interaction.followup.send("⚠️ Something went wrong fetching the weather. Try again later.")
         return
 
@@ -81,9 +102,96 @@ async def weather(interaction: discord.Interaction, zipcode: str):
 
     await interaction.followup.send(embed=embed)
 
-    # drop references and hand freed heap back to the OS so RSS
-    # falls after each command instead of only ever rising.
     del result, current, upcoming, embed
+    release_free_memory()
+
+
+@tree.command(
+    name="droneweather",
+    description="Wind profile from ground to 400 ft for a specific coordinate",
+)
+@app_commands.describe(
+    coordinates="Latitude, longitude. Right-click in Google Maps to copy, e.g. 34.4208, -119.6982",
+    when="Which forecast hour to show. Defaults to now.",
+)
+@app_commands.choices(
+    when=[app_commands.Choice(name=label, value=hours) for label, hours in WHEN_CHOICES]
+)
+async def droneweather(
+    interaction: discord.Interaction,
+    coordinates: str,
+    when: app_commands.Choice[int] = None,
+):
+    await interaction.response.defer()
+
+    offset = when.value if when is not None else 0
+    when_label = when.name if when is not None else "Now"
+
+    try:
+        lat, lon = parse_coordinates(coordinates)
+        result = await get_drone_conditions(lat, lon, offset)
+    except DroneLookupError as e:
+        log.info("/droneweather coords=%r offset=%s failed: %s", coordinates, offset, e)
+        await interaction.followup.send(f"⚠️ {e}")
+        return
+    except Exception:
+        log.exception("/droneweather coords=%r offset=%s unexpected error", coordinates, offset)
+        await interaction.followup.send("⚠️ Something went wrong fetching conditions. Try again later.")
+        return
+
+    # Monospace block inside the embed so the gradient columns line up.
+    lines = []
+    for w in result["winds"]:
+        speed = fmt(w["speed_mph"], " mph")
+        mark = " *" if w.get("estimated") else "  "
+        direction = f" {w['direction']}" if w["direction"] else ""
+        lines.append(f"{w['height_m']:>4} m ({w['height_ft']:>3} ft)  {speed:>9}{mark}{direction}")
+    gradient = "```\n" + "\n".join(lines) + "\n```"
+
+    time_note = result["local_time"].replace("T", " ")
+    if offset:
+        time_note = f"{time_note} local ({when_label})"
+    else:
+        time_note = f"{time_note} local (now)"
+
+    embed = discord.Embed(
+        title=f"Flight conditions at {result['latitude']}, {result['longitude']}",
+        description=(
+            f"{time_note}\n"
+            f"Ground elevation {fmt(result['elevation_ft'], ' ft')}\n\n"
+            f"**Winds aloft**\n{gradient}"
+            + (
+                "\\* 120 m is extrapolated from the 10 m and 80 m values "
+                "using a power-law fit; HRRR does not forecast it directly.\n"
+                if result.get("has_estimate") else ""
+            )
+            + "120 m is about 394 ft, roughly the Part 107 ceiling."
+        ),
+        color=discord.Color.dark_teal(),
+    )
+
+    embed.add_field(name="Surface gusts", value=fmt(result["gusts_mph"], " mph"), inline=True)
+    embed.add_field(name="Temperature", value=fmt(result["temperature_f"], "°F"), inline=True)
+    embed.add_field(name="Visibility", value=fmt(result["visibility_mi"], " mi"), inline=True)
+    embed.add_field(name="Precipitation (past hr)", value=fmt(result["precip_in"], " in"), inline=True)
+    # Labelled as coverage, with the altitude band, so it cannot be read
+    # as a cloud ceiling height.
+    embed.add_field(
+        name="Low cloud cover (below 2 km)",
+        value=fmt(result["cloud_cover_low"], "% of sky"),
+        inline=True,
+    )
+
+    embed.set_footer(
+        text=(
+            "Model forecast (HRRR), not observed conditions. "
+            "Does not check airspace, TFRs, or authorization."
+        )
+    )
+
+    await interaction.followup.send(embed=embed)
+
+    del result, embed, lines, gradient
     release_free_memory()
 
 
